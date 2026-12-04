@@ -218,6 +218,32 @@ export const test = {
 };
 
 const LongPollingMethods = new Set<string>(['CSS.takeComputedStyleUpdates']);
+const lexmountPacketLimit = 8 * 1024 * 1024;
+const lexmountHeaderLimit = 16 * 1024;
+const lexmountHeaderDecoder = new TextDecoder('utf-8', {fatal: true});
+
+interface LexmountScreencastListener {
+  onFrame(header: Record<string, unknown>, bytes: Uint8Array<ArrayBuffer>): void;
+  onStopped(streamId: string): void;
+  onInvalidPacket(): void;
+  onClose(): void;
+}
+
+interface PendingScreencastStop {
+  streamId: string;
+  confirm: () => void;
+  request?: Promise<void>;
+}
+
+function withScreencastTimeout<T>(reply: Promise<T>, onTimeout?: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      onTimeout?.();
+      reject(new Error('Screencast command timed out'));
+    }, 8_000);
+    void reply.then(resolve, reject).finally(() => window.clearTimeout(timer));
+  });
+}
 
 export class SessionRouter {
   readonly #connection: Connection;
@@ -228,6 +254,9 @@ export class SessionRouter {
     target: TargetBase,
     callbacks: Map<number, CallbackWithDebugInfo>,
     proxyConnection: Connection|undefined|null,
+    screencast?: LexmountScreencastListener,
+    lateStartCleanup?: Promise<void>,
+    pendingStop?: PendingScreencastStop,
   }>();
   #pendingScripts: Array<() => void> = [];
 
@@ -240,6 +269,9 @@ export class SessionRouter {
     this.#connection.setOnMessage(this.onMessage.bind(this));
 
     this.#connection.setOnDisconnect(reason => {
+      for (const session of this.#sessions.values()) {
+        session.screencast?.onClose();
+      }
       const session = this.#sessions.get('');
       if (session) {
         session.target.dispose(reason);
@@ -270,6 +302,7 @@ export class SessionRouter {
     for (const callback of session.callbacks.values()) {
       SessionRouter.dispatchUnregisterSessionError(callback);
     }
+    session.screencast?.onClose();
     this.#sessions.delete(sessionId);
   }
 
@@ -287,6 +320,145 @@ export class SessionRouter {
 
   connection(): Connection {
     return this.#connection;
+  }
+
+  listenForLexmountScreencast(sessionId: string, listener: LexmountScreencastListener): () => void {
+    const session = this.#sessions.get(sessionId);
+    if (!session || session.proxyConnection) {
+      throw new Error('Screencast session unavailable');
+    }
+    session.screencast = listener;
+    return () => {
+      if (session.screencast === listener) {
+        session.screencast = undefined;
+      }
+    };
+  }
+
+  async #stopScreencastStream(sessionId: string, streamId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId);
+    if (!session) {
+      throw new Error('Screencast session unavailable');
+    }
+    const pending = session.pendingStop;
+    if (pending && pending.streamId !== streamId) {
+      throw new Error('Another screencast stream is awaiting stop');
+    }
+    if (pending?.request) {
+      return await pending.request;
+    }
+
+    // Keep the ID after a failed stop. A new start must finish retiring this stream first.
+    const {promise, resolve, reject} = Promise.withResolvers<void>();
+    const stop: PendingScreencastStop = {
+      streamId,
+      confirm: () => {
+        delete session.pendingStop;
+        resolve();
+      },
+      request: withScreencastTimeout(promise),
+    };
+    session.pendingStop = stop;
+    this.sendMessage(sessionId, 'Lexmount', 'Lexmount.stopScreencast' as QualifiedName, {streamId}, error => {
+      if (error && !(error.code === -32602 && error.message === 'Unknown screencast streamId')) {
+        reject(error);
+        return;
+      }
+      // A reply can arrive after a timeout, while a retry for the same stream is in flight.
+      if (session.pendingStop?.streamId === streamId) {
+        session.pendingStop.confirm();
+      }
+      resolve();
+    });
+    try {
+      await stop.request;
+    } finally {
+      delete stop.request;
+    }
+  }
+
+  async sendScreencastCommand(sessionId: string, method: string, params: Object|null = null, signal?: AbortSignal):
+      Promise<unknown> {
+    const session = this.#sessions.get(sessionId);
+    if (!session || signal?.aborted) {
+      throw new Error('Screencast session unavailable');
+    }
+    if (method === 'Lexmount.stopScreencast' && params && 'streamId' in params &&
+        typeof params.streamId === 'string') {
+      return await this.#stopScreencastStream(sessionId, params.streamId);
+    }
+    const start = method === 'Lexmount.startScreencast';
+    if (start) {
+      if (session.lateStartCleanup) {
+        await withScreencastTimeout(session.lateStartCleanup);
+      }
+      if (session.pendingStop && !signal?.aborted && this.#sessions.get(sessionId) === session) {
+        await this.#stopScreencastStream(sessionId, session.pendingStop.streamId);
+      }
+      if (this.#sessions.get(sessionId) !== session || signal?.aborted) {
+        throw new Error('Screencast session unavailable');
+      }
+    }
+
+    const reply = new Promise<unknown>((resolve, reject) => {
+      this.sendMessage(sessionId, method.split('.')[0], method as QualifiedName, params, (error, result) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      });
+    });
+    if (!start) {
+      return await withScreencastTimeout(reply);
+    }
+    return await withScreencastTimeout(reply, () => {
+      // A timed-out start can still create a stream. Retire that exact stream before another start.
+      const cleanup = reply.then(async result => {
+        if (this.#sessions.get(sessionId) === session && result && typeof result === 'object' && 'streamId' in result &&
+            typeof result.streamId === 'string' && result.streamId) {
+          await this.#stopScreencastStream(sessionId, result.streamId);
+        }
+      }, () => {});
+      session.lateStartCleanup = cleanup;
+      const clear = (): void => {
+        if (session.lateStartCleanup === cleanup) {
+          delete session.lateStartCleanup;
+        }
+      };
+      void cleanup.then(clear, clear);
+    });
+  }
+
+  #onLexmountScreencastPacket(packet: ArrayBuffer): void {
+    if (![...this.#sessions.values()].some(session => session.screencast)) {
+      return;
+    }
+    try {
+      if (packet.byteLength < 6 || packet.byteLength > lexmountPacketLimit) {
+        throw new Error('Invalid screencast packet length');
+      }
+      const length = new DataView(packet).getUint32(0, false);
+      if (!length || length > lexmountHeaderLimit || 4 + length >= packet.byteLength) {
+        throw new Error('Invalid screencast header length');
+      }
+      const header: unknown = JSON.parse(lexmountHeaderDecoder.decode(new Uint8Array(packet, 4, length)));
+      if (!header || typeof header !== 'object' || Array.isArray(header)) {
+        throw new Error('Invalid screencast header');
+      }
+      const fields = header as Record<string, unknown>;
+      const sessionId = fields.sessionId ?? '';
+      if (typeof sessionId !== 'string') {
+        throw new Error('Invalid screencast session');
+      }
+      this.#sessions.get(sessionId)?.screencast?.onFrame(fields, new Uint8Array(packet, 4 + length));
+    } catch {
+      // Without a valid header there is no session ID. Only notify a uniquely identifiable stream.
+      const listeners = [...this.#sessions.values()].map(session => session.screencast).filter(Boolean);
+      if (listeners.length === 1) {
+        listeners[0]?.onInvalidPacket();
+      }
+    }
   }
 
   sendMessage(sessionId: string, domain: string, method: QualifiedName, params: Object|null, callback: Callback): void {
@@ -334,6 +506,10 @@ export class SessionRouter {
   }
 
   private onMessage(message: string|Object): void {
+    if (message instanceof ArrayBuffer) {
+      this.#onLexmountScreencastPacket(message);
+      return;
+    }
     if (test.dumpProtocol) {
       test.dumpProtocol('backend: ' + ((typeof message === 'string') ? message : JSON.stringify(message)));
     }
@@ -373,6 +549,17 @@ export class SessionRouter {
 
     // If this message is directly for the target controlled by the proxy connection, don't handle it.
     if (session.proxyConnection) {
+      return;
+    }
+
+    if (messageObject.method === 'Lexmount.screencastStopped') {
+      const streamId = messageObject.params?.streamId;
+      if (typeof streamId === 'string') {
+        if (session.pendingStop?.streamId === streamId) {
+          session.pendingStop.confirm();
+        }
+        session.screencast?.onStopped(streamId);
+      }
       return;
     }
 

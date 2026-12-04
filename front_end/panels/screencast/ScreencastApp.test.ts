@@ -73,7 +73,7 @@ describeWithMockConnection('ScreencastApp', () => {
     app.rootView?.detach();
   });
 
-  it('can start casting', async () => {
+  it('starts H.264 and keeps a failed preview paused when the tab becomes visible again', async () => {
     const screencastApp = new Screencast.ScreencastApp.ScreencastApp();
     screencastApp.presentUI(document);
     const tabTarget = createTarget({type: SDK.Target.Type.TAB});
@@ -81,7 +81,17 @@ describeWithMockConnection('ScreencastApp', () => {
     const target = createTarget({parentTarget: tabTarget});
     const screenCaptureModel = target.model(SDK.ScreenCaptureModel.ScreenCaptureModel);
     assert.exists(screenCaptureModel);
-    await expectCall(sinon.stub(screenCaptureModel, 'startScreencast'));
+    const start = sinon.stub(screenCaptureModel, 'startH264Screencast');
+    const [video] = await expectCall<Parameters<typeof screenCaptureModel.startH264Screencast>, Promise<number>>(
+        start, {fakeFn: async () => 1});
+    video.onUnavailable('unavailable');
+
+    const hidden = sinon.stub(document, 'hidden');
+    hidden.get(() => true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    hidden.get(() => false);
+    document.dispatchEvent(new Event('visibilitychange'));
+    sinon.assert.calledOnce(start);
     screencastApp.rootView?.detach();
   });
 });

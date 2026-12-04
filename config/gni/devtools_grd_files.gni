@@ -935,6 +935,7 @@ grd_files_unbundled_sources = [
   "front_end/core/sdk/EventBreakpointsModel.js",
   "front_end/core/sdk/FrameAssociated.js",
   "front_end/core/sdk/FrameManager.js",
+  "front_end/core/sdk/H264Screencast.js",
   "front_end/core/sdk/HeapProfilerModel.js",
   "front_end/core/sdk/HttpReasonPhraseStrings.js",
   "front_end/core/sdk/IOModel.js",

@@ -21,6 +21,18 @@ const UIStrings = {
    * @description Accessible alt text for the screencast canvas rendering of the debug target webpage
    */
   screencastViewOfDebugTarget: 'Screencast view of debug target',
+  /** @description Message when the remote H.264 preview cannot be displayed. */
+  previewUnavailable: 'Live preview unavailable',
+  /** @description Status while retrying the H.264 live preview. */
+  previewRecovering: 'Restoring live preview…',
+  /** @description The local browser cannot decode H.264 video. */
+  previewDecoderUnavailable: 'Use a browser that supports H.264 decoding to view the live preview.',
+  /** @description The remote browser cannot capture H.264 video. */
+  previewBrowserUnavailable: 'The remote browser does not support H.264 live preview.',
+  /** @description The remote gateway cannot deliver H.264 video. */
+  previewGatewayUnavailable: 'This session environment does not support H.264 live preview.',
+  /** @description Button to start the live preview again. */
+  retryPreview: 'Retry',
   /**
    * @description Glass pane element text content in Screencast View of the Remote Devices tab when toggling screencast
    */
@@ -75,7 +87,9 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   private screenZoom: number;
   private screenOffsetTop: number;
   private pageScaleFactor: number;
-  private imageElement!: HTMLImageElement;
+  #statusElement!: HTMLElement;
+  #statusMessage!: HTMLElement;
+  #retryButton!: HTMLElement;
   private viewportElement!: HTMLElement;
   private glassPaneElement!: HTMLElement;
   private canvasElement!: HTMLCanvasElement;
@@ -110,6 +124,15 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   private historyEntries?: Protocol.Page.NavigationEntry[];
   private isCasting = false;
   private screencastOperationId?: number;
+  #castAttempt?: AbortController;
+  #selected = true;
+  #failure?: SDK.ScreenCaptureModel.PreviewFailure;
+  #videoFrame?: VideoFrame;
+  #videoMetadata?: Protocol.Page.ScreencastFrameMetadata;
+  #drawn = 0;
+  #firstDraw = 0;
+  #lastDraw = 0;
+  #longestDrawGap = 0;
   constructor(screenCaptureModel: SDK.ScreenCaptureModel.ScreenCaptureModel) {
     super();
     this.registerRequiredCSS(screencastViewStyles);
@@ -135,6 +158,15 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     this.element.classList.add('screencast');
 
     this.createNavigationBar();
+    this.#statusElement = this.element.createChild('div', 'screencast-unavailable hidden');
+    this.#statusMessage = this.#statusElement.createChild('span');
+    this.#statusMessage.setAttribute('role', 'status');
+    this.#retryButton = this.#statusElement.appendChild(UI.UIUtils.createTextButton(i18nString(UIStrings.retryPreview), () => {
+      this.#failure = undefined;
+      this.stopCasting();
+      void this.startCasting();
+      this.#showPreviewStatus('recovering');
+    }));
     this.viewportElement = this.element.createChild('div', 'screencast-viewport hidden');
     this.canvasContainerElement = this.viewportElement.createChild('div', 'screencast-canvas-container');
     this.glassPaneElement = this.canvasContainerElement.createChild('div', 'screencast-glasspane fill hidden');
@@ -162,7 +194,6 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     this.titleElement.style.top = '0';
     this.titleElement.style.left = '0';
 
-    this.imageElement = new Image();
     this.context = this.canvasElement.getContext('2d') as CanvasRenderingContext2D;
     this.checkerboardPattern = this.createCheckerboardPattern(this.context);
 
@@ -174,15 +205,48 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     this.updateGlasspane();
   }
 
+  #onTabSelection = (event: MessageEvent): void => {
+    if (event.source !== window.parent || event.origin !== window.location.origin ||
+        event.data?.type !== 'lexmount:viewer-selection' || typeof event.data.selected !== 'boolean') {
+      return;
+    }
+    this.#selected = event.data.selected;
+    this.#updateCasting();
+  };
+
+  #updateCasting = (): void => {
+    if (!this.#selected || document.hidden) {
+      this.stopCasting();
+    } else {
+      void this.startCasting();
+    }
+  };
+
+  override wasShown(): void {
+    const managed = new URLSearchParams(window.location.search).get('lexmountViewerTab') === '1';
+    if (managed && window.frameElement) {
+      this.#selected = window.frameElement.classList.contains('active');
+      window.addEventListener('message', this.#onTabSelection);
+    }
+    document.addEventListener('visibilitychange', this.#updateCasting);
+  }
+
   override willHide(): void {
+    window.removeEventListener('message', this.#onTabSelection);
+    document.removeEventListener('visibilitychange', this.#updateCasting);
+    window.clearTimeout(this.deferredCasting);
     this.stopCasting();
   }
 
   private async startCasting(): Promise<void> {
-    if (SDK.TargetManager.TargetManager.instance().allTargetsSuspended()) {
+    if (!this.#selected || document.hidden || SDK.TargetManager.TargetManager.instance().allTargetsSuspended()) {
       return;
     }
 
+    if (this.#failure) {
+      this.#showPreviewStatus(this.#failure);
+      return;
+    }
     if (this.isCasting) {
       return;
     }
@@ -190,29 +254,82 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
 
     const maxImageDimension = 2048;
     const dimensions = this.viewportDimensions();
-    if (dimensions.width < 0 || dimensions.height < 0) {
+    if (dimensions.width <= 0 || dimensions.height <= 0) {
       this.isCasting = false;
       return;
     }
     dimensions.width *= window.devicePixelRatio;
     dimensions.height *= window.devicePixelRatio;
     // Note: startScreencast width and height are expected to be integers so must be floored.
-    this.screencastOperationId = await this.screenCaptureModel.startScreencast(
-        Protocol.Page.StartScreencastRequestFormat.Jpeg, 80, Math.floor(Math.min(maxImageDimension, dimensions.width)),
-        Math.floor(Math.min(maxImageDimension, dimensions.height)), undefined, this.screencastFrame.bind(this),
-        this.screencastVisibilityChanged.bind(this));
+    const attempt = new AbortController();
+    this.#castAttempt = attempt;
+    const evenLimit = (size: number, minimum: number): number =>
+        Math.floor(Math.min(maxImageDimension, Math.max(minimum, size)) / 2) * 2;
+    const preferredWindow = new URLSearchParams(window.location.search).get('lexmountScreencastWindow') === '1' ? 1 : 6;
+    try {
+      const operationId = await this.screenCaptureModel.startH264Screencast({
+        maxWidth: evenLimit(dimensions.width, 1280),
+        maxHeight: evenLimit(dimensions.height, 720),
+        window: preferredWindow,
+        signal: attempt.signal,
+        onStarted: window => this.#onStreamStarted(window),
+        onRecovering: () => {
+          if (!attempt.signal.aborted) {
+            this.#showPreviewStatus('recovering');
+          }
+        },
+        onUnavailable: reason => this.#showPreviewStatus(reason),
+        onFrame: (frame, metadata) => !attempt.signal.aborted && this.#paintVideoFrame(frame, metadata),
+      }, this.screencastVisibilityChanged.bind(this));
+      if (attempt.signal.aborted) {
+        this.screenCaptureModel.stopH264Screencast(operationId);
+        return;
+      }
+      this.screencastOperationId = operationId;
+    } catch {
+      if (!attempt.signal.aborted) {
+        this.#showPreviewStatus('unavailable');
+      }
+      return;
+    }
     if (this.overlayModel) {
       this.overlayModel.setHighlighter(this);
     }
   }
 
+  #showPreviewStatus(reason: SDK.ScreenCaptureModel.PreviewFailure|'recovering'): void {
+    if (reason !== 'recovering') {
+      this.#failure = reason;
+    }
+    const messages = {
+      recovering: i18nString(UIStrings.previewRecovering),
+      unavailable: i18nString(UIStrings.previewUnavailable),
+      decoder: i18nString(UIStrings.previewDecoderUnavailable),
+      browser: i18nString(UIStrings.previewBrowserUnavailable),
+      gateway: i18nString(UIStrings.previewGatewayUnavailable),
+    };
+    this.#closeVideoFrame();
+    this.viewportElement.classList.add('hidden');
+    this.#statusMessage.textContent = messages[reason];
+    this.#retryButton.classList.toggle('hidden', reason === 'recovering');
+    this.#statusElement.classList.remove('hidden');
+  }
+
   private stopCasting(): void {
-    if (!this.screencastOperationId) {
+    window.clearTimeout(this.deferredCasting);
+    if (!this.isCasting) {
       return;
     }
-    this.screenCaptureModel.stopScreencast(this.screencastOperationId);
+    this.#statusElement.classList.add('hidden');
+    this.viewportElement.classList.add('hidden');
+    this.#castAttempt?.abort();
+    this.#castAttempt = undefined;
+    if (this.screencastOperationId !== undefined) {
+      this.screenCaptureModel.stopH264Screencast(this.screencastOperationId);
+    }
     this.screencastOperationId = undefined;
     this.isCasting = false;
+    this.#closeVideoFrame();
     for (const emulationModel of SDK.TargetManager.TargetManager.instance().models(SDK.EmulationModel.EmulationModel)) {
       void emulationModel.overrideEmulateTouch(false);
     }
@@ -221,35 +338,71 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     }
   }
 
-  private screencastFrame(base64Data: string, metadata: Protocol.Page.ScreencastFrameMetadata): void {
-    this.imageElement.onload = () => {
-      this.pageScaleFactor = metadata.pageScaleFactor;
-      this.screenOffsetTop = metadata.offsetTop;
-      this.scrollOffsetX = metadata.scrollOffsetX;
-      this.scrollOffsetY = metadata.scrollOffsetY;
-
-      const deviceSizeRatio = metadata.deviceHeight / metadata.deviceWidth;
-      const dimensionsCSS = this.viewportDimensions();
-
-      this.imageZoom = Math.min(
-          dimensionsCSS.width / this.imageElement.naturalWidth,
-          dimensionsCSS.height / (this.imageElement.naturalWidth * deviceSizeRatio));
-      this.viewportElement.classList.remove('hidden');
-      if (this.imageZoom < 1.01 / window.devicePixelRatio) {
-        this.imageZoom = 1 / window.devicePixelRatio;
-      }
-      this.screenZoom = this.imageElement.naturalWidth * this.imageZoom / metadata.deviceWidth;
-      this.viewportElement.style.width = metadata.deviceWidth * this.screenZoom + 'px';
-      this.viewportElement.style.height = metadata.deviceHeight * this.screenZoom + 'px';
-
-      const data = this.highlightNode ? {node: this.highlightNode, selectorList: undefined} : {clear: true};
-      void this.updateHighlightInOverlayAndRepaint(data, this.highlightConfig);
-    };
-    this.imageElement.src = 'data:image/jpg;base64,' + base64Data;
+  #closeVideoFrame(): void {
+    this.#videoFrame?.close();
+    this.#videoFrame = undefined;
+    this.#videoMetadata = undefined;
   }
 
-  private isGlassPaneActive(): boolean {
-    return !this.glassPaneElement.classList.contains('hidden');
+  #onStreamStarted(window: number): void {
+    this.viewportElement.classList.add('hidden');
+    this.#closeVideoFrame();
+    this.#drawn = 0;
+    this.#firstDraw = 0;
+    this.#lastDraw = 0;
+    this.#longestDrawGap = 0;
+    Object.assign(this.canvasElement.dataset, {
+      screencastFormat: 'h264',
+      screencastWindow: String(window),
+      screencastDrawnFrames: '0',
+      screencastDrawnFps: '0',
+      screencastMaxDrawGapMs: '0',
+    });
+  }
+
+  #paintVideoFrame(frame: VideoFrame, metadata: Protocol.Page.ScreencastFrameMetadata): boolean {
+    this.#videoFrame?.close();
+    this.#videoFrame = frame.clone();
+    this.#videoMetadata = metadata;
+    this.#updateFrameGeometry(metadata, frame.displayWidth);
+    if (!this.repaint()) {
+      this.viewportElement.classList.add('hidden');
+      this.#closeVideoFrame();
+      return false;
+    }
+    this.#statusElement.classList.add('hidden');
+    const now = performance.now();
+    if (this.#drawn === 0) {
+      this.#firstDraw = now;
+    } else {
+      this.#longestDrawGap = Math.max(this.#longestDrawGap, now - this.#lastDraw);
+    }
+    ++this.#drawn;
+    this.#lastDraw = now;
+    const elapsed = now - this.#firstDraw;
+    this.canvasElement.dataset.screencastDrawnFrames = String(this.#drawn);
+    this.canvasElement.dataset.screencastDrawnFps =
+        elapsed > 0 ? ((this.#drawn - 1) * 1000 / elapsed).toFixed(2) : '0';
+    this.canvasElement.dataset.screencastMaxDrawGapMs = this.#longestDrawGap.toFixed(2);
+    return true;
+  }
+
+  #updateFrameGeometry(metadata: Protocol.Page.ScreencastFrameMetadata, frameWidth: number): void {
+    this.pageScaleFactor = metadata.pageScaleFactor;
+    this.screenOffsetTop = metadata.offsetTop;
+    this.scrollOffsetX = metadata.scrollOffsetX;
+    this.scrollOffsetY = metadata.scrollOffsetY;
+    const deviceSizeRatio = metadata.deviceHeight / metadata.deviceWidth;
+    const dimensionsCSS = this.viewportDimensions();
+    this.imageZoom = Math.min(dimensionsCSS.width / frameWidth, dimensionsCSS.height / (frameWidth * deviceSizeRatio));
+    this.viewportElement.classList.remove('hidden');
+    this.screenZoom = frameWidth * this.imageZoom / metadata.deviceWidth;
+    this.viewportElement.style.width = metadata.deviceWidth * this.screenZoom + 'px';
+    this.viewportElement.style.height = metadata.deviceHeight * this.screenZoom + 'px';
+  }
+
+  private isInputBlocked(): boolean {
+    return !this.#videoFrame || !this.glassPaneElement.classList.contains('hidden');
   }
 
   private screencastVisibilityChanged(visible: boolean): void {
@@ -279,7 +432,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   }
 
   private async handleMouseEvent(event: MouseEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }
@@ -315,7 +468,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   }
 
   private async handleWheelEvent(event: WheelEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }
@@ -330,7 +483,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
 
   // guojinghua@lexmount: change to async function
   private async handleKeyEvent(event: KeyboardEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }
@@ -396,7 +549,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
       returnByValue: true,
       silent: true,
     });
-    if (response.result && response.result.value) {
+    if (response.result?.value) {
       await navigator.clipboard.writeText(response.result.value);
       return true;
     }
@@ -438,6 +591,14 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
       delete this.deferredCasting;
     }
 
+    if (this.#videoFrame && this.#videoMetadata) {
+      this.#updateFrameGeometry(this.#videoMetadata, this.#videoFrame.displayWidth);
+      this.repaint();
+      return;
+    }
+    if (this.isCasting) {
+      return;
+    }
     this.stopCasting();
     this.deferredCasting = window.setTimeout(this.startCasting.bind(this), 100);
   }
@@ -500,12 +661,20 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     return model;
   }
 
-  private repaint(): void {
+  private repaint(): boolean {
     const model = this.model;
     const config = this.config;
+    const source = this.#videoFrame;
+    if (!source) {
+      return false;
+    }
 
+    const {displayWidth: width, displayHeight: height} = source;
     const canvasWidth = this.canvasElement.getBoundingClientRect().width;
     const canvasHeight = this.canvasElement.getBoundingClientRect().height;
+    if (!canvasWidth || !canvasHeight) {
+      return false;
+    }
     this.canvasElement.width = window.devicePixelRatio * canvasWidth;
     this.canvasElement.height = window.devicePixelRatio * canvasHeight;
 
@@ -519,7 +688,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     }
     this.context.fillRect(0, 0, canvasWidth, this.screenOffsetTop * this.screenZoom);
     this.context.fillRect(
-        0, this.screenOffsetTop * this.screenZoom + this.imageElement.naturalHeight * this.imageZoom, canvasWidth,
+        0, this.screenOffsetTop * this.screenZoom + height * this.imageZoom, canvasWidth,
         canvasHeight);
     this.context.restore();
 
@@ -554,9 +723,9 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     }
 
     this.context.drawImage(
-        this.imageElement, 0, this.screenOffsetTop * this.screenZoom, this.imageElement.naturalWidth * this.imageZoom,
-        this.imageElement.naturalHeight * this.imageZoom);
+        source, 0, this.screenOffsetTop * this.screenZoom, width * this.imageZoom, height * this.imageZoom);
     this.context.restore();
+    return true;
   }
 
   private cssColor(color: Protocol.DOM.RGBA): string {
