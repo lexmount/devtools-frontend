@@ -233,6 +233,72 @@ describeWithMockConnection('ScreenCaptureModel', () => {
       }
     });
 
+    it('keeps a failed stop until the gateway confirms that stream is gone', async () => {
+      const router = target.router();
+      assert.exists(router);
+      const commands: string[] = [];
+      let stops = 0;
+      sinon.stub(router, 'sendMessage').callsFake((_session, _domain, method, params, reply) => {
+        commands.push(method);
+        if (String(method) === 'Lexmount.stopScreencast') {
+          assert.deepEqual(params, {streamId: 'old'});
+          if (++stops < 3) {
+            reply({code: -32000, message: 'Temporary stop failure'}, null);
+          } else {
+            reply({code: -32602, message: 'Unknown screencast streamId'}, null);
+          }
+        } else {
+          reply(null, {streamId: 'new'});
+        }
+      });
+      const start = 'Lexmount.startScreencast';
+      const stop = 'Lexmount.stopScreencast';
+      const failure = {code: -32000, message: 'Temporary stop failure'};
+      assert.deepEqual(await router.sendScreencastCommand(target.sessionId, stop, {streamId: 'old'}).catch(e => e),
+                       failure);
+      assert.deepEqual(await router.sendScreencastCommand(target.sessionId, start).catch(e => e), failure);
+      assert.deepEqual(commands, [stop, stop]);
+      assert.deepEqual(await router.sendScreencastCommand(target.sessionId, start), {streamId: 'new'});
+      assert.deepEqual(commands, [stop, stop, stop, start]);
+    });
+
+    it('accepts a delayed stop confirmation only for its own stream', async () => {
+      const router = target.router();
+      assert.exists(router);
+      const clock = sinon.useFakeTimers();
+      const send = sinon.stub(router, 'sendMessage');
+      const commands = () => send.getCalls().filter(call => call.args[1] === 'Lexmount');
+      try {
+        const stop = (streamId: string) =>
+            router.sendScreencastCommand(target.sessionId, 'Lexmount.stopScreencast', {streamId});
+        const start = () => router.sendScreencastCommand(target.sessionId, 'Lexmount.startScreencast');
+        const first = stop('old').catch(e => e.message);
+        await clock.tickAsync(8_001);
+        assert.strictEqual(await first, 'Screencast command timed out');
+        const retry = start();
+        assert.deepEqual(commands()[1].args.slice(2, 4), ['Lexmount.stopScreencast', {streamId: 'old'}]);
+        commands()[0].args[4](null, {});
+        await clock.tickAsync(0);
+        assert.strictEqual(String(commands()[2].args[2]), 'Lexmount.startScreencast');
+        commands()[2].args[4](null, {streamId: 'new'});
+        await retry;
+
+        const stopNew = stop('new');
+        const next = start();
+        commands()[1].args[4](null, {});
+        await clock.tickAsync(0);
+        assert.lengthOf(commands(), 4);
+        commands()[3].args[4](null, {});
+        await stopNew;
+        await clock.tickAsync(0);
+        assert.lengthOf(commands(), 5);
+        commands()[4].args[4](null, {streamId: 'last'});
+        assert.deepEqual(await next, {streamId: 'last'});
+      } finally {
+        clock.restore();
+      }
+    });
+
     it('retries a stopped stream once on the same connection, then reports failure', async () => {
       const router = target.router();
       assert.exists(router);

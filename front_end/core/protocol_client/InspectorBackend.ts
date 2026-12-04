@@ -229,6 +229,12 @@ interface LexmountScreencastListener {
   onClose(): void;
 }
 
+interface PendingScreencastStop {
+  streamId: string;
+  confirm: () => void;
+  request?: Promise<void>;
+}
+
 function withScreencastTimeout<T>(reply: Promise<T>, onTimeout?: () => void): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -250,6 +256,7 @@ export class SessionRouter {
     proxyConnection: Connection|undefined|null,
     screencast?: LexmountScreencastListener,
     lateStartCleanup?: Promise<void>,
+    pendingStop?: PendingScreencastStop,
   }>();
   #pendingScripts: Array<() => void> = [];
 
@@ -328,19 +335,73 @@ export class SessionRouter {
     };
   }
 
+  async #stopScreencastStream(sessionId: string, streamId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId);
+    if (!session) {
+      throw new Error('Screencast session unavailable');
+    }
+    const pending = session.pendingStop;
+    if (pending && pending.streamId !== streamId) {
+      throw new Error('Another screencast stream is awaiting stop');
+    }
+    if (pending?.request) {
+      return await pending.request;
+    }
+
+    // Keep the ID after a failed stop. A new start must finish retiring this stream first.
+    const {promise, resolve, reject} = Promise.withResolvers<void>();
+    const stop: PendingScreencastStop = {
+      streamId,
+      confirm: () => {
+        delete session.pendingStop;
+        resolve();
+      },
+      request: withScreencastTimeout(promise),
+    };
+    session.pendingStop = stop;
+    this.sendMessage(sessionId, 'Lexmount', 'Lexmount.stopScreencast' as QualifiedName, {streamId}, error => {
+      if (error && !(error.code === -32602 && error.message === 'Unknown screencast streamId')) {
+        reject(error);
+        return;
+      }
+      // A reply can arrive after a timeout, while a retry for the same stream is in flight.
+      if (session.pendingStop?.streamId === streamId) {
+        session.pendingStop.confirm();
+      }
+      resolve();
+    });
+    try {
+      await stop.request;
+    } finally {
+      delete stop.request;
+    }
+  }
+
   async sendScreencastCommand(sessionId: string, method: string, params: Object|null = null, signal?: AbortSignal):
       Promise<unknown> {
     const session = this.#sessions.get(sessionId);
-    const start = method === 'Lexmount.startScreencast';
-    if (start && session?.lateStartCleanup) {
-      await withScreencastTimeout(session.lateStartCleanup);
-    }
-    if (!session || this.#sessions.get(sessionId) !== session || signal?.aborted) {
+    if (!session || signal?.aborted) {
       throw new Error('Screencast session unavailable');
     }
+    if (method === 'Lexmount.stopScreencast' && params && 'streamId' in params &&
+        typeof params.streamId === 'string') {
+      return await this.#stopScreencastStream(sessionId, params.streamId);
+    }
+    const start = method === 'Lexmount.startScreencast';
+    if (start) {
+      if (session.lateStartCleanup) {
+        await withScreencastTimeout(session.lateStartCleanup);
+      }
+      if (session.pendingStop && !signal?.aborted && this.#sessions.get(sessionId) === session) {
+        await this.#stopScreencastStream(sessionId, session.pendingStop.streamId);
+      }
+      if (this.#sessions.get(sessionId) !== session || signal?.aborted) {
+        throw new Error('Screencast session unavailable');
+      }
+    }
 
-    const send = (name: string, args: Object|null): Promise<unknown> => new Promise((resolve, reject) => {
-      this.sendMessage(sessionId, name.split('.')[0], name as QualifiedName, args, (error, result) => {
+    const reply = new Promise<unknown>((resolve, reject) => {
+      this.sendMessage(sessionId, method.split('.')[0], method as QualifiedName, params, (error, result) => {
         if (error) {
           reject(error);
         } else {
@@ -348,7 +409,6 @@ export class SessionRouter {
         }
       });
     });
-    const reply = send(method, params);
     if (!start) {
       return await withScreencastTimeout(reply);
     }
@@ -357,7 +417,7 @@ export class SessionRouter {
       const cleanup = reply.then(async result => {
         if (this.#sessions.get(sessionId) === session && result && typeof result === 'object' && 'streamId' in result &&
             typeof result.streamId === 'string' && result.streamId) {
-          await send('Lexmount.stopScreencast', {streamId: result.streamId});
+          await this.#stopScreencastStream(sessionId, result.streamId);
         }
       }, () => {});
       session.lateStartCleanup = cleanup;
@@ -495,6 +555,9 @@ export class SessionRouter {
     if (messageObject.method === 'Lexmount.screencastStopped') {
       const streamId = messageObject.params?.streamId;
       if (typeof streamId === 'string') {
+        if (session.pendingStop?.streamId === streamId) {
+          session.pendingStop.confirm();
+        }
         session.screencast?.onStopped(streamId);
       }
       return;
