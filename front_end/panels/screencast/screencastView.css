@@ -52,6 +52,14 @@
   z-index: 2;  /* Above .screencast-glasspane. */
 }
 
+.screencast-unavailable {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: auto;
+}
+
 .screencast-viewport {
   display: flex;
   flex: none;

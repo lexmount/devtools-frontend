@@ -154,7 +154,6 @@ let connectionFactory: () => Connection;
 
 export class Connection {
   declare onMessage: ((arg0: Object) => void)|null;
-  requestReconnect?(): void;
 
   setOnMessage(_onMessage: (arg0: Object|string) => void): void {
   }
@@ -226,6 +225,7 @@ const lexmountHeaderDecoder = new TextDecoder('utf-8', {fatal: true});
 interface LexmountScreencastListener {
   onFrame(header: Record<string, unknown>, bytes: Uint8Array<ArrayBuffer>): void;
   onStopped(streamId: string): void;
+  onInvalidPacket(): void;
   onClose(): void;
 }
 
@@ -357,7 +357,11 @@ export class SessionRouter {
       }
       this.#sessions.get(sessionId)?.screencast?.onFrame(fields, new Uint8Array(packet, 4 + length));
     } catch {
-      this.#connection.requestReconnect?.();
+      // Without a valid header there is no session ID. Only notify a uniquely identifiable stream.
+      const listeners = [...this.#sessions.values()].map(session => session.screencast).filter(Boolean);
+      if (listeners.length === 1) {
+        listeners[0]?.onInvalidPacket();
+      }
     }
   }
 

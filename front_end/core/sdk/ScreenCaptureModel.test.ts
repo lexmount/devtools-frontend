@@ -111,6 +111,62 @@ describeWithMockConnection('ScreenCaptureModel', () => {
   });
 
   describe('Screencasting', () => {
+    it('reports unsupported H.264 without starting the native Page screencast', async () => {
+      const router = target.router();
+      assert.exists(router);
+      const capabilities = sinon.stub(router, 'sendScreencastCommand').resolves({
+        screencast: {version: 1, binary: true, formats: ['jpeg']},
+      });
+      const pageStart = sinon.spy(target.pageAgent(), 'invoke_startScreencast');
+      const onUnavailable = sinon.stub();
+      await screenCaptureModel.startH264Screencast({
+        maxWidth: 1280, maxHeight: 720, window: 1, signal: new AbortController().signal,
+        onFrame: () => true, onStarted: noop, onRecovering: noop, onUnavailable,
+      }, noop);
+      sinon.assert.notCalled(pageStart);
+
+      // Native capture can interrupt and resume the viewer. A terminal failure still needs a manual retry.
+      const {id} = await startMockScreencast(screenCaptureModel);
+      await stopMockScreencast(screenCaptureModel, {id});
+      await startMockScreencast(screenCaptureModel);
+      sinon.assert.calledOnce(capabilities);
+      sinon.assert.calledOnceWithExactly(onUnavailable, 'browser');
+    });
+
+    it('retries a stopped stream once on the same connection, then reports failure', async () => {
+      const router = target.router();
+      assert.exists(router);
+      const peer = {version: 1, binary: true, formats: ['h264']};
+      let starts = 0;
+      sinon.stub(router, 'sendScreencastCommand').callsFake(async (_sessionId, method) => {
+        if (method === 'Lexmount.getCapabilities') {
+          return {screencast: {...peer, gateway: peer}};
+        }
+        assert.strictEqual(method, 'Lexmount.startScreencast');
+        return {streamId: String(++starts), format: 'h264', flowControl: 'credit-v1', maxInFlightFrames: 1};
+      });
+      const listen = sinon.spy(router, 'listenForLexmountScreencast');
+      const pageStart = sinon.spy(target.pageAgent(), 'invoke_startScreencast');
+      const restarted = Promise.withResolvers<void>();
+      const unavailable = Promise.withResolvers<SDK.ScreenCaptureModel.PreviewFailure>();
+      const onRecovering = sinon.stub();
+      await screenCaptureModel.startH264Screencast({
+        maxWidth: 1280, maxHeight: 720, window: 1, signal: new AbortController().signal,
+        onFrame: () => true, onStarted: () => {
+          if (starts === 2) {
+            restarted.resolve();
+          }
+        }, onRecovering, onUnavailable: unavailable.resolve,
+      }, noop);
+      listen.firstCall.args[1].onStopped('1');
+      await restarted.promise;
+      listen.secondCall.args[1].onStopped('2');
+      assert.strictEqual(await unavailable.promise, 'unavailable');
+      assert.strictEqual(starts, 2);
+      sinon.assert.calledOnce(onRecovering);
+      sinon.assert.notCalled(pageStart);
+    });
+
     describe('only one screencast operation', () => {
       it('startScreencast should start screen casting', async () => {
         const {cdpRequest} = await startMockScreencast(screenCaptureModel, {

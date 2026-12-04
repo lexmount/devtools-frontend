@@ -11513,11 +11513,29 @@
   "panels/screencast/ScreencastView.ts | mouseInput": {
     "message": "使用鼠标"
   },
+  "panels/screencast/ScreencastView.ts | previewBrowserUnavailable": {
+    "message": "远端浏览器不支持 H.264 实时预览。"
+  },
+  "panels/screencast/ScreencastView.ts | previewDecoderUnavailable": {
+    "message": "请使用支持 H.264 解码的浏览器查看实时预览。"
+  },
+  "panels/screencast/ScreencastView.ts | previewGatewayUnavailable": {
+    "message": "当前会话环境不支持 H.264 实时预览。"
+  },
+  "panels/screencast/ScreencastView.ts | previewRecovering": {
+    "message": "正在恢复实时预览…"
+  },
+  "panels/screencast/ScreencastView.ts | previewUnavailable": {
+    "message": "实时预览暂不可用"
+  },
   "panels/screencast/ScreencastView.ts | profilingInProgress": {
     "message": "正在进行性能分析"
   },
   "panels/screencast/ScreencastView.ts | reload": {
     "message": "重新加载"
+  },
+  "panels/screencast/ScreencastView.ts | retryPreview": {
+    "message": "重试"
   },
   "panels/screencast/ScreencastView.ts | screencastViewOfDebugTarget": {
     "message": "调试目标的抓屏视图"

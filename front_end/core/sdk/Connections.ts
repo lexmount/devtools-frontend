@@ -124,11 +124,6 @@ export class WebSocketConnection implements ProtocolClient.InspectorBackend.Conn
     this.close();
   }
 
-  requestReconnect(): void {
-    // The normal close event runs the Inspector's reconnect flow.
-    this.#socket?.close();
-  }
-
   private onOpen(): void {
     this.#connected = true;
     if (this.#socket) {

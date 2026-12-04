@@ -6,6 +6,7 @@ import type * as Protocol from '../../generated/protocol.js';
 
 type Outcome = 'displayed'|'dropped'|'decode-error';
 type PacketHeader = Record<string, unknown>;
+export type H264Failure = 'retryable'|'unavailable'|'decoder'|'browser'|'gateway';
 type Format = 'credit-v1'|'credit-window-v1';
 
 export interface H264Transport {
@@ -13,8 +14,7 @@ export interface H264Transport {
   subscribe(
       onFrame: (header: PacketHeader, bytes: Uint8Array<ArrayBuffer>) => void,
       onStopped: (streamId: string) => void,
-      onClose: () => void): () => void;
-  reconnect(): void;
+      onClose: () => void, onInvalidPacket: () => void): () => void;
 }
 
 export interface H264Options {
@@ -23,7 +23,7 @@ export interface H264Options {
   window: number;
   onStarted: (window: number) => void;
   onFrame: (frame: VideoFrame, metadata: Protocol.Page.ScreencastFrameMetadata) => boolean;
-  onUnsupported: () => void;
+  onFailure: (reason: H264Failure) => void;
 }
 
 function record(value: unknown): Record<string, unknown>|undefined {
@@ -42,11 +42,18 @@ function windowLimit(peer: Record<string, unknown>): number {
       1;
 }
 
-export function negotiateH264(result: unknown, preferredWindow: number): {flowControl: Format, window: number}|null {
+function negotiateH264(result: unknown, preferredWindow: number):
+    {flowControl: Format, window: number}|'browser'|'gateway'|'unavailable' {
   const browser = record(record(result)?.screencast);
   const gateway = record(browser?.gateway);
-  if (!supportsH264(browser) || !supportsH264(gateway)) {
-    return null;
+  if (!browser) {
+    return 'unavailable';
+  }
+  if (!supportsH264(browser)) {
+    return 'browser';
+  }
+  if (!supportsH264(gateway)) {
+    return 'gateway';
   }
   const window = Math.max(1, Math.min(preferredWindow, 8, windowLimit(browser), windowLimit(gateway)));
   return {flowControl: window > 1 ? 'credit-window-v1' : 'credit-v1', window};
@@ -81,13 +88,21 @@ export class H264Screencast {
   #lastTimestamp = -1;
   #window = 1;
   #retired = false;
+  #firstFrameTimer?: number;
+  #firstDisplayTime?: number;
+  #displayedAnotherFrame = false;
+
+  get hasPlayedStably(): boolean {
+    return this.#displayedAnotherFrame && this.#firstDisplayTime !== undefined &&
+        performance.now() - this.#firstDisplayTime >= 10_000;
+  }
 
   constructor(readonly transport: H264Transport, readonly options: H264Options) {
   }
 
-  async start(stopLegacy: () => Promise<void>, signal?: AbortSignal): Promise<boolean> {
+  async start(signal: AbortSignal): Promise<H264Failure|void> {
     if (!globalThis.isSecureContext || typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
-      return false;
+      return 'decoder';
     }
     const capabilities = await this.transport.command('Lexmount.getCapabilities').catch(error => {
       if (record(error)?.code === -32601) {
@@ -96,22 +111,22 @@ export class H264Screencast {
       throw error;
     });
     const selection = negotiateH264(capabilities, this.options.window);
-    if (!selection || signal?.aborted) {
-      return false;
+    if (signal.aborted) {
+      return;
+    }
+    if (typeof selection === 'string') {
+      return selection;
     }
 
-    await stopLegacy();
-    if (signal?.aborted) {
-      return false;
-    }
     this.#unsubscribe = this.transport.subscribe(
         (header, bytes) => this.#receive(header, bytes),
         streamId => {
           if (this.#streamId === streamId) {
-            this.#reconnect();
+            this.#streamId = undefined;
+            this.#fail('retryable');
           }
         },
-        () => this.dispose());
+        () => this.dispose(), () => this.#fail('retryable'));
 
     try {
       const response = record(await this.transport.command('Lexmount.startScreencast', {
@@ -128,18 +143,17 @@ export class H264Screencast {
         throw new Error('Missing screencast stream ID');
       }
       this.#streamId = response.streamId;
-      if (signal?.aborted || response.format !== 'h264' || response.flowControl !== selection.flowControl ||
+      if (signal.aborted || response.format !== 'h264' || response.flowControl !== selection.flowControl ||
           response.maxInFlightFrames !== selection.window) {
-        await this.stop();
-        return false;
+        return 'unavailable';
       }
       this.#window = selection.window;
+      this.#firstFrameTimer = window.setTimeout(() => this.#fail('retryable'), 5_000);
       this.options.onStarted(selection.window);
-      return true;
     } catch (error) {
       this.dispose();
       if (record(error)?.code === -32601) {
-        return false;
+        return 'unavailable';
       }
       throw error;
     }
@@ -155,6 +169,7 @@ export class H264Screencast {
 
   dispose(): void {
     this.#retired = true;
+    window.clearTimeout(this.#firstFrameTimer);
     this.#streamId = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
@@ -162,10 +177,11 @@ export class H264Screencast {
     this.#pending.clear();
   }
 
-  #reconnect(): void {
+  #fail(reason: H264Failure): void {
     if (!this.#retired) {
-      this.dispose();
-      this.transport.reconnect();
+      this.#retired = true;
+      window.clearTimeout(this.#firstFrameTimer);
+      this.options.onFailure(reason);
     }
   }
 
@@ -184,7 +200,7 @@ export class H264Screencast {
         streamId: this.#streamId,
         frameId,
         outcome,
-      }).catch(() => this.#reconnect());
+      }).catch(() => this.#fail('retryable'));
     }
   }
 
@@ -199,7 +215,7 @@ export class H264Screencast {
   #handleDecodeError(error: unknown): void {
     this.#resetDecoder('decode-error');
     if (error instanceof DOMException && error.name === 'NotSupportedError') {
-      this.options.onUnsupported();
+      this.#fail('decoder');
     }
   }
 
@@ -208,10 +224,18 @@ export class H264Screencast {
       output: frame => {
         try {
           const pending = this.#pending.get(frame.timestamp);
-          if (decoder !== this.#decoder || !pending) {
+          if (this.#retired || decoder !== this.#decoder || !pending) {
             return;
           }
           const drawn = this.options.onFrame(frame, pending.metadata);
+          if (drawn) {
+            if (this.#firstDisplayTime === undefined) {
+              this.#firstDisplayTime = performance.now();
+              window.clearTimeout(this.#firstFrameTimer);
+            } else {
+              this.#displayedAnotherFrame = true;
+            }
+          }
           this.#pending.delete(frame.timestamp);
           this.#ack(pending.frameId, drawn ? 'displayed' : 'dropped');
         } catch (error) {
@@ -234,7 +258,7 @@ export class H264Screencast {
   }
 
   #receive(header: PacketHeader, bytes: Uint8Array<ArrayBuffer>): void {
-    if (!this.#streamId || header.streamId !== this.#streamId) {
+    if (this.#retired || !this.#streamId || header.streamId !== this.#streamId) {
       return;
     }
     const {frameId, timestampUs, keyFrame, codec, codedWidth, codedHeight, metadata} = header;
