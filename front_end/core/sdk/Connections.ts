@@ -92,9 +92,10 @@ export class WebSocketConnection implements ProtocolClient.InspectorBackend.Conn
       url: Platform.DevToolsPath.UrlString,
       onWebSocketDisconnect: (message: Platform.UIString.LocalizedString) => void) {
     this.#socket = new WebSocket(url);
+    this.#socket.binaryType = 'arraybuffer';
     this.#socket.onerror = this.onError.bind(this);
     this.#socket.onopen = this.onOpen.bind(this);
-    this.#socket.onmessage = (messageEvent: MessageEvent<string>): void => {
+    this.#socket.onmessage = (messageEvent: MessageEvent<string|ArrayBuffer>): void => {
       if (this.onMessage) {
         this.onMessage.call(null, messageEvent.data);
       }
@@ -121,6 +122,11 @@ export class WebSocketConnection implements ProtocolClient.InspectorBackend.Conn
       this.#onDisconnect.call(null, 'connection failed');
     }
     this.close();
+  }
+
+  requestReconnect(): void {
+    // The normal close event runs the Inspector's reconnect flow.
+    this.#socket?.close();
   }
 
   private onOpen(): void {

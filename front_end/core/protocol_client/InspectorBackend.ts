@@ -154,6 +154,7 @@ let connectionFactory: () => Connection;
 
 export class Connection {
   declare onMessage: ((arg0: Object) => void)|null;
+  requestReconnect?(): void;
 
   setOnMessage(_onMessage: (arg0: Object|string) => void): void {
   }
@@ -218,6 +219,15 @@ export const test = {
 };
 
 const LongPollingMethods = new Set<string>(['CSS.takeComputedStyleUpdates']);
+const lexmountPacketLimit = 8 * 1024 * 1024;
+const lexmountHeaderLimit = 16 * 1024;
+const lexmountHeaderDecoder = new TextDecoder('utf-8', {fatal: true});
+
+interface LexmountScreencastListener {
+  onFrame(header: Record<string, unknown>, bytes: Uint8Array<ArrayBuffer>): void;
+  onStopped(streamId: string): void;
+  onClose(): void;
+}
 
 export class SessionRouter {
   readonly #connection: Connection;
@@ -228,6 +238,7 @@ export class SessionRouter {
     target: TargetBase,
     callbacks: Map<number, CallbackWithDebugInfo>,
     proxyConnection: Connection|undefined|null,
+    screencast?: LexmountScreencastListener,
   }>();
   #pendingScripts: Array<() => void> = [];
 
@@ -240,6 +251,9 @@ export class SessionRouter {
     this.#connection.setOnMessage(this.onMessage.bind(this));
 
     this.#connection.setOnDisconnect(reason => {
+      for (const session of this.#sessions.values()) {
+        session.screencast?.onClose();
+      }
       const session = this.#sessions.get('');
       if (session) {
         session.target.dispose(reason);
@@ -270,6 +284,7 @@ export class SessionRouter {
     for (const callback of session.callbacks.values()) {
       SessionRouter.dispatchUnregisterSessionError(callback);
     }
+    session.screencast?.onClose();
     this.#sessions.delete(sessionId);
   }
 
@@ -287,6 +302,63 @@ export class SessionRouter {
 
   connection(): Connection {
     return this.#connection;
+  }
+
+  listenForLexmountScreencast(sessionId: string, listener: LexmountScreencastListener): () => void {
+    const session = this.#sessions.get(sessionId);
+    if (!session || session.proxyConnection) {
+      throw new Error('Screencast session unavailable');
+    }
+    session.screencast = listener;
+    return () => {
+      if (session.screencast === listener) {
+        session.screencast = undefined;
+      }
+    };
+  }
+
+  sendScreencastCommand(sessionId: string, method: string, params: Object|null = null): Promise<unknown> {
+    if (!this.#sessions.has(sessionId)) {
+      return Promise.reject(new Error('Screencast session unavailable'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('Screencast command timed out')), 8_000);
+      this.sendMessage(sessionId, method.split('.')[0], method as QualifiedName, params, (error, result) => {
+        window.clearTimeout(timer);
+        if (error) {
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      });
+    });
+  }
+
+  #onLexmountScreencastPacket(packet: ArrayBuffer): void {
+    if (![...this.#sessions.values()].some(session => session.screencast)) {
+      return;
+    }
+    try {
+      if (packet.byteLength < 6 || packet.byteLength > lexmountPacketLimit) {
+        throw new Error('Invalid screencast packet length');
+      }
+      const length = new DataView(packet).getUint32(0, false);
+      if (!length || length > lexmountHeaderLimit || 4 + length >= packet.byteLength) {
+        throw new Error('Invalid screencast header length');
+      }
+      const header: unknown = JSON.parse(lexmountHeaderDecoder.decode(new Uint8Array(packet, 4, length)));
+      if (!header || typeof header !== 'object' || Array.isArray(header)) {
+        throw new Error('Invalid screencast header');
+      }
+      const fields = header as Record<string, unknown>;
+      const sessionId = fields.sessionId ?? '';
+      if (typeof sessionId !== 'string') {
+        throw new Error('Invalid screencast session');
+      }
+      this.#sessions.get(sessionId)?.screencast?.onFrame(fields, new Uint8Array(packet, 4 + length));
+    } catch {
+      this.#connection.requestReconnect?.();
+    }
   }
 
   sendMessage(sessionId: string, domain: string, method: QualifiedName, params: Object|null, callback: Callback): void {
@@ -334,6 +406,10 @@ export class SessionRouter {
   }
 
   private onMessage(message: string|Object): void {
+    if (message instanceof ArrayBuffer) {
+      this.#onLexmountScreencastPacket(message);
+      return;
+    }
     if (test.dumpProtocol) {
       test.dumpProtocol('backend: ' + ((typeof message === 'string') ? message : JSON.stringify(message)));
     }
@@ -373,6 +449,14 @@ export class SessionRouter {
 
     // If this message is directly for the target controlled by the proxy connection, don't handle it.
     if (session.proxyConnection) {
+      return;
+    }
+
+    if (messageObject.method === 'Lexmount.screencastStopped') {
+      const streamId = messageObject.params?.streamId;
+      if (typeof streamId === 'string') {
+        session.screencast?.onStopped(streamId);
+      }
       return;
     }
 

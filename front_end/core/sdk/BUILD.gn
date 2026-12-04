@@ -46,6 +46,7 @@ devtools_module("sdk") {
     "EventBreakpointsModel.ts",
     "FrameAssociated.ts",
     "FrameManager.ts",
+    "H264Screencast.ts",
     "HeapProfilerModel.ts",
     "HttpReasonPhraseStrings.ts",
     "IOModel.ts",

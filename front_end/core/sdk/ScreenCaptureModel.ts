@@ -5,6 +5,7 @@
 import type * as ProtocolProxyApi from '../../generated/protocol-proxy-api.js';
 import type * as Protocol from '../../generated/protocol.js';
 
+import {H264Screencast, type H264Options} from './H264Screencast.js';
 import {OverlayModel} from './OverlayModel.js';
 import {SDKModel} from './SDKModel.js';
 import {Capability, type Target} from './Target.js';
@@ -30,10 +31,16 @@ interface ScreencastOperation {
     onScreencastFrame: ScreencastFrameCallback,
     onScreencastVisibilityChanged: ScreencastVisibilityChangedCallback,
   };
+  video?: ViewerScreencastOptions;
 }
 
 type ScreencastFrameCallback = ((arg0: Protocol.binary, arg1: Protocol.Page.ScreencastFrameMetadata) => void);
 type ScreencastVisibilityChangedCallback = ((arg0: boolean) => void);
+
+export interface ViewerScreencastOptions extends Omit<H264Options, 'onUnsupported'> {
+  signal: AbortSignal;
+  onLegacy: () => void;
+}
 
 // Manages concurrent screencast requests by queuing and prioritizing.
 //
@@ -57,6 +64,10 @@ export class ScreenCaptureModel extends SDKModel<void> implements ProtocolProxyA
   readonly #agent: ProtocolProxyApi.PageApi;
   #nextScreencastOperationId = 1;
   #screencastOperations: ScreencastOperation[] = [];
+  #screencastTransition: Promise<unknown> = Promise.resolve();
+  #h264?: H264Screencast;
+  #legacyActive = false;
+  #disposed = false;
   constructor(target: Target) {
     super(target);
     this.#agent = target.pageAgent();
@@ -66,15 +77,8 @@ export class ScreenCaptureModel extends SDKModel<void> implements ProtocolProxyA
   async startScreencast(
       format: Protocol.Page.StartScreencastRequestFormat, quality: number, maxWidth: number|undefined,
       maxHeight: number|undefined, everyNthFrame: number|undefined, onFrame: ScreencastFrameCallback,
-      onVisibilityChanged: ScreencastVisibilityChangedCallback): Promise<number> {
-    const currentRequest = this.#screencastOperations.at(-1);
-    if (currentRequest) {
-      // If there already is a screencast operation in progress, we need to stop it now and handle the
-      // incoming request. Once that request is stopped, we'll return back to handling the stopped operation.
-      await this.#agent.invoke_stopScreencast();
-    }
-
-    const operation = {
+      onVisibilityChanged: ScreencastVisibilityChangedCallback, video?: ViewerScreencastOptions): Promise<number> {
+    const operation: ScreencastOperation = {
       id: this.#nextScreencastOperationId++,
       request: {
         format,
@@ -86,36 +90,110 @@ export class ScreenCaptureModel extends SDKModel<void> implements ProtocolProxyA
       callbacks: {
         onScreencastFrame: onFrame,
         onScreencastVisibilityChanged: onVisibilityChanged,
-      }
+      },
+      video,
     };
-    this.#screencastOperations.push(operation);
-    void this.#agent.invoke_startScreencast({format, quality, maxWidth, maxHeight, everyNthFrame});
 
-    return operation.id;
+    return await this.#queueScreencastTransition(async () => {
+      if (this.#disposed || video?.signal.aborted) {
+        return operation.id;
+      }
+      await this.#stopActiveScreencast();
+      this.#screencastOperations.push(operation);
+      await this.#startOperation(operation);
+      return operation.id;
+    });
   }
 
   stopScreencast(id: number): void {
-    const operationToStop = this.#screencastOperations.pop();
-    if (!operationToStop) {
-      throw new Error('There is no screencast operation to stop.');
+    void this.#queueScreencastTransition(async () => {
+      const index = this.#screencastOperations.findIndex(operation => operation.id === id);
+      if (index < 0) {
+        return;
+      }
+      const wasActive = index === this.#screencastOperations.length - 1;
+      this.#screencastOperations.splice(index, 1);
+      if (wasActive) {
+        await this.#stopActiveScreencast();
+        const next = this.#screencastOperations.at(-1);
+        if (next) {
+          await this.#startOperation(next);
+        }
+      }
+    });
+  }
+
+  #queueScreencastTransition<T>(transition: () => Promise<T>): Promise<T> {
+    const pending = this.#screencastTransition.then(transition);
+    this.#screencastTransition = pending.catch(() => {
+      this.target().router()?.connection().requestReconnect?.();
+    });
+    return pending;
+  }
+
+  async #stopActiveScreencast(): Promise<void> {
+    const h264 = this.#h264;
+    this.#h264 = undefined;
+    if (h264) {
+      await h264.stop();
+    } else if (this.#legacyActive) {
+      this.#legacyActive = false;
+      await this.#agent.invoke_stopScreencast();
+    }
+  }
+
+  #startLegacyScreencast(operation: ScreencastOperation): void {
+    if (!this.#disposed && !operation.video?.signal.aborted) {
+      this.#legacyActive = true;
+      operation.video?.onLegacy();
+      void this.#agent.invoke_startScreencast(operation.request);
+    }
+  }
+
+  async #startOperation(operation: ScreencastOperation): Promise<void> {
+    const video = operation.video;
+    const target = this.target();
+    const router = target.router();
+    if (this.#disposed || video?.signal.aborted) {
+      return;
+    }
+    if (!video || !router?.connection().requestReconnect) {
+      this.#startLegacyScreencast(operation);
+      return;
     }
 
-    if (operationToStop.id !== id) {
-      throw new Error('Trying to stop a screencast operation that is not being served right now.');
+    const h264 = new H264Screencast({
+      command: (method, params) => router.sendScreencastCommand(target.sessionId, method, params),
+      subscribe: (onFrame, onStopped, onClose) =>
+          router.listenForLexmountScreencast(target.sessionId, {onFrame, onStopped, onClose}),
+      reconnect: () => router.connection().requestReconnect?.(),
+    }, {
+      ...video,
+      onUnsupported: () => {
+        void this.#queueScreencastTransition(async () => {
+          if (this.#h264 === h264) {
+            await this.#stopActiveScreencast();
+            this.#startLegacyScreencast(operation);
+          }
+        });
+      },
+    });
+    const started = await h264.start(async () => {
+      await router.sendScreencastCommand(target.sessionId, 'Page.stopScreencast');
+    }, video.signal);
+    if (started) {
+      this.#h264 = h264;
+    } else {
+      this.#startLegacyScreencast(operation);
     }
-    void this.#agent.invoke_stopScreencast();
+  }
 
-    // The latest operation is concluded, let's return back to the previous request now, if it exists.
-    const nextOperation = this.#screencastOperations.at(-1);
-    if (nextOperation) {
-      void this.#agent.invoke_startScreencast({
-        format: nextOperation.request.format,
-        quality: nextOperation.request.quality,
-        maxWidth: nextOperation.request.maxWidth,
-        maxHeight: nextOperation.request.maxHeight,
-        everyNthFrame: nextOperation.request.everyNthFrame,
-      });
-    }
+  override dispose(): void {
+    this.#disposed = true;
+    this.#screencastOperations = [];
+    this.#h264?.dispose();
+    this.#h264 = undefined;
+    this.#legacyActive = false;
   }
 
   async captureScreenshot(
@@ -151,7 +229,7 @@ export class ScreenCaptureModel extends SDKModel<void> implements ProtocolProxyA
     void this.#agent.invoke_screencastFrameAck({sessionId});
 
     const currentRequest = this.#screencastOperations.at(-1);
-    if (currentRequest) {
+    if (currentRequest && this.#legacyActive) {
       currentRequest.callbacks.onScreencastFrame.call(null, data, metadata);
     }
   }
