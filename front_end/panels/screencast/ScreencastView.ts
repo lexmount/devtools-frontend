@@ -126,6 +126,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   private screencastOperationId?: number;
   #castAttempt?: AbortController;
   #selected = true;
+  #failure?: SDK.ScreenCaptureModel.PreviewFailure;
   #videoFrame?: VideoFrame;
   #videoMetadata?: Protocol.Page.ScreencastFrameMetadata;
   #drawn = 0;
@@ -161,6 +162,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     this.#statusMessage = this.#statusElement.createChild('span');
     this.#statusMessage.setAttribute('role', 'status');
     this.#retryButton = this.#statusElement.appendChild(UI.UIUtils.createTextButton(i18nString(UIStrings.retryPreview), () => {
+      this.#failure = undefined;
       this.stopCasting();
       void this.startCasting();
       this.#showPreviewStatus('recovering');
@@ -241,6 +243,10 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
       return;
     }
 
+    if (this.#failure) {
+      this.#showPreviewStatus(this.#failure);
+      return;
+    }
     if (this.isCasting) {
       return;
     }
@@ -267,7 +273,11 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
         window: preferredWindow,
         signal: attempt.signal,
         onStarted: window => this.#onStreamStarted(window),
-        onRecovering: () => this.#showPreviewStatus('recovering'),
+        onRecovering: () => {
+          if (!attempt.signal.aborted) {
+            this.#showPreviewStatus('recovering');
+          }
+        },
         onUnavailable: reason => this.#showPreviewStatus(reason),
         onFrame: (frame, metadata) => !attempt.signal.aborted && this.#paintVideoFrame(frame, metadata),
       }, this.screencastVisibilityChanged.bind(this));
@@ -288,6 +298,9 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   }
 
   #showPreviewStatus(reason: SDK.ScreenCaptureModel.PreviewFailure|'recovering'): void {
+    if (reason !== 'recovering') {
+      this.#failure = reason;
+    }
     const messages = {
       recovering: i18nString(UIStrings.previewRecovering),
       unavailable: i18nString(UIStrings.previewUnavailable),
@@ -388,8 +401,8 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
     this.viewportElement.style.height = metadata.deviceHeight * this.screenZoom + 'px';
   }
 
-  private isGlassPaneActive(): boolean {
-    return !this.glassPaneElement.classList.contains('hidden');
+  private isInputBlocked(): boolean {
+    return !this.#videoFrame || !this.glassPaneElement.classList.contains('hidden');
   }
 
   private screencastVisibilityChanged(visible: boolean): void {
@@ -419,7 +432,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   }
 
   private async handleMouseEvent(event: MouseEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }
@@ -455,7 +468,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
   }
 
   private async handleWheelEvent(event: WheelEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }
@@ -470,7 +483,7 @@ export class ScreencastView extends UI.Widget.VBox implements SDK.OverlayModel.H
 
   // guojinghua@lexmount: change to async function
   private async handleKeyEvent(event: KeyboardEvent): Promise<void> {
-    if (this.isGlassPaneActive()) {
+    if (this.isInputBlocked()) {
       event.consume();
       return;
     }

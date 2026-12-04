@@ -39,7 +39,6 @@ export type PreviewFailure = Exclude<H264Failure, 'retryable'>;
 
 export interface ViewerScreencastOptions extends Omit<H264Options, 'onFailure'> {
   signal: AbortSignal;
-  onRecovering: () => void;
   onUnavailable: (reason: PreviewFailure) => void;
 }
 
@@ -178,7 +177,7 @@ export class ScreenCaptureModel extends SDKModel<void> implements ProtocolProxyA
     }
 
     const stream = new H264Screencast({
-      command: (method, params) => router.sendScreencastCommand(target.sessionId, method, params),
+      command: (method, params, signal) => router.sendScreencastCommand(target.sessionId, method, params, signal),
       subscribe: (onFrame, onStopped, onClose, onInvalidPacket) =>
           router.listenForLexmountScreencast(target.sessionId, {onFrame, onStopped, onClose, onInvalidPacket}),
     }, {

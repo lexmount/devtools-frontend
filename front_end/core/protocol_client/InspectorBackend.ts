@@ -229,6 +229,16 @@ interface LexmountScreencastListener {
   onClose(): void;
 }
 
+function withScreencastTimeout<T>(reply: Promise<T>, onTimeout?: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      onTimeout?.();
+      reject(new Error('Screencast command timed out'));
+    }, 8_000);
+    void reply.then(resolve, reject).finally(() => window.clearTimeout(timer));
+  });
+}
+
 export class SessionRouter {
   readonly #connection: Connection;
   #lastMessageId = 1;
@@ -239,6 +249,7 @@ export class SessionRouter {
     callbacks: Map<number, CallbackWithDebugInfo>,
     proxyConnection: Connection|undefined|null,
     screencast?: LexmountScreencastListener,
+    lateStartCleanup?: Promise<void>,
   }>();
   #pendingScripts: Array<() => void> = [];
 
@@ -317,20 +328,45 @@ export class SessionRouter {
     };
   }
 
-  sendScreencastCommand(sessionId: string, method: string, params: Object|null = null): Promise<unknown> {
-    if (!this.#sessions.has(sessionId)) {
-      return Promise.reject(new Error('Screencast session unavailable'));
+  async sendScreencastCommand(sessionId: string, method: string, params: Object|null = null, signal?: AbortSignal):
+      Promise<unknown> {
+    const session = this.#sessions.get(sessionId);
+    const start = method === 'Lexmount.startScreencast';
+    if (start && session?.lateStartCleanup) {
+      await withScreencastTimeout(session.lateStartCleanup);
     }
-    return new Promise((resolve, reject) => {
-      const timer = window.setTimeout(() => reject(new Error('Screencast command timed out')), 8_000);
-      this.sendMessage(sessionId, method.split('.')[0], method as QualifiedName, params, (error, result) => {
-        window.clearTimeout(timer);
+    if (!session || this.#sessions.get(sessionId) !== session || signal?.aborted) {
+      throw new Error('Screencast session unavailable');
+    }
+
+    const send = (name: string, args: Object|null): Promise<unknown> => new Promise((resolve, reject) => {
+      this.sendMessage(sessionId, name.split('.')[0], name as QualifiedName, args, (error, result) => {
         if (error) {
           reject(error);
         } else {
           resolve(result);
         }
       });
+    });
+    const reply = send(method, params);
+    if (!start) {
+      return await withScreencastTimeout(reply);
+    }
+    return await withScreencastTimeout(reply, () => {
+      // A timed-out start can still create a stream. Retire that exact stream before another start.
+      const cleanup = reply.then(async result => {
+        if (this.#sessions.get(sessionId) === session && result && typeof result === 'object' && 'streamId' in result &&
+            typeof result.streamId === 'string' && result.streamId) {
+          await send('Lexmount.stopScreencast', {streamId: result.streamId});
+        }
+      }, () => {});
+      session.lateStartCleanup = cleanup;
+      const clear = (): void => {
+        if (session.lateStartCleanup === cleanup) {
+          delete session.lateStartCleanup;
+        }
+      };
+      void cleanup.then(clear, clear);
     });
   }
 

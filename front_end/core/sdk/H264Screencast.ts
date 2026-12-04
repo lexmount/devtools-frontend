@@ -10,7 +10,7 @@ export type H264Failure = 'retryable'|'unavailable'|'decoder'|'browser'|'gateway
 type Format = 'credit-v1'|'credit-window-v1';
 
 export interface H264Transport {
-  command(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  command(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   subscribe(
       onFrame: (header: PacketHeader, bytes: Uint8Array<ArrayBuffer>) => void,
       onStopped: (streamId: string) => void,
@@ -22,6 +22,7 @@ export interface H264Options {
   maxHeight: number;
   window: number;
   onStarted: (window: number) => void;
+  onRecovering: () => void;
   onFrame: (frame: VideoFrame, metadata: Protocol.Page.ScreencastFrameMetadata) => boolean;
   onFailure: (reason: H264Failure) => void;
 }
@@ -88,13 +89,16 @@ export class H264Screencast {
   #lastTimestamp = -1;
   #window = 1;
   #retired = false;
-  #firstFrameTimer?: number;
+  #displayTimer?: number;
+  #decodeInterruptedAt?: number;
+  #earnedRetry = false;
   #firstDisplayTime?: number;
   #displayedAnotherFrame = false;
 
   get hasPlayedStably(): boolean {
-    return this.#displayedAnotherFrame && this.#firstDisplayTime !== undefined &&
-        performance.now() - this.#firstDisplayTime >= 10_000;
+    return this.#earnedRetry ||
+        (this.#displayedAnotherFrame && this.#firstDisplayTime !== undefined &&
+         (this.#decodeInterruptedAt ?? performance.now()) - this.#firstDisplayTime >= 10_000);
   }
 
   constructor(readonly transport: H264Transport, readonly options: H264Options) {
@@ -138,7 +142,7 @@ export class H264Screencast {
         maxFramesPerSecond: 25,
         maxWidth: this.options.maxWidth,
         maxHeight: this.options.maxHeight,
-      }));
+      }, signal));
       if (typeof response?.streamId !== 'string' || !response.streamId) {
         throw new Error('Missing screencast stream ID');
       }
@@ -148,7 +152,7 @@ export class H264Screencast {
         return 'unavailable';
       }
       this.#window = selection.window;
-      this.#firstFrameTimer = window.setTimeout(() => this.#fail('retryable'), 5_000);
+      this.#displayTimer = window.setTimeout(() => this.#fail('retryable'), 5_000);
       this.options.onStarted(selection.window);
     } catch (error) {
       this.dispose();
@@ -169,7 +173,7 @@ export class H264Screencast {
 
   dispose(): void {
     this.#retired = true;
-    window.clearTimeout(this.#firstFrameTimer);
+    window.clearTimeout(this.#displayTimer);
     this.#streamId = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
@@ -180,7 +184,7 @@ export class H264Screencast {
   #fail(reason: H264Failure): void {
     if (!this.#retired) {
       this.#retired = true;
-      window.clearTimeout(this.#firstFrameTimer);
+      window.clearTimeout(this.#displayTimer);
       this.options.onFailure(reason);
     }
   }
@@ -212,10 +216,16 @@ export class H264Screencast {
     this.#pending.clear();
   }
 
-  #handleDecodeError(error: unknown): void {
+  #handleDecodeError(error?: unknown): void {
     this.#resetDecoder('decode-error');
     if (error instanceof DOMException && error.name === 'NotSupportedError') {
       this.#fail('decoder');
+    } else if (!this.#retired && this.#firstDisplayTime !== undefined && this.#decodeInterruptedAt === undefined) {
+      // An unchanged page may have no new frames. Start this deadline only on an actual decoding failure.
+      this.#decodeInterruptedAt = performance.now();
+      this.#earnedRetry = this.hasPlayedStably;
+      this.options.onRecovering();
+      this.#displayTimer = window.setTimeout(() => this.#fail('retryable'), 5_000);
     }
   }
 
@@ -229,9 +239,11 @@ export class H264Screencast {
           }
           const drawn = this.options.onFrame(frame, pending.metadata);
           if (drawn) {
-            if (this.#firstDisplayTime === undefined) {
+            if (this.#firstDisplayTime === undefined || this.#decodeInterruptedAt !== undefined) {
+              this.#displayedAnotherFrame = false;
+              this.#decodeInterruptedAt = undefined;
               this.#firstDisplayTime = performance.now();
-              window.clearTimeout(this.#firstFrameTimer);
+              window.clearTimeout(this.#displayTimer);
             } else {
               this.#displayedAnotherFrame = true;
             }
@@ -270,7 +282,7 @@ export class H264Screencast {
         typeof timestampUs !== 'number' || !Number.isSafeInteger(timestampUs) || timestampUs <= this.#lastTimestamp ||
         typeof keyFrame !== 'boolean' || typeof codec !== 'string' || !/^avc1\.[0-9a-f]{6}$/i.test(codec) ||
         !isDimension(codedWidth) || !isDimension(codedHeight) || !isFrameMetadata(metadata)) {
-      this.#resetDecoder('decode-error');
+      this.#handleDecodeError();
       this.#ack(frameId, 'decode-error');
       return;
     }
